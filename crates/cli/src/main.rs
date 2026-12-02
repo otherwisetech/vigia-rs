@@ -22,7 +22,7 @@ struct Args {
 }
 
 /// Options that take a value; everything else starting with `--` is a flag.
-const WITH_VALUE: &[&str] = &["propose", "db", "days", "status", "owner", "owner-kind", "business-days", "country", "year", "ident", "detail", "role", "category", "kind", "name", "expires", "issued", "host", "notes", "cost", "currency", "note", "provider", "reference", "lead", "recurrence", "notice", "months", "url", "tags"];
+const WITH_VALUE: &[&str] = &["propose", "db", "days", "status", "owner", "owner-kind", "also-owner", "remove-owner", "business-days", "country", "year", "ident", "detail", "role", "category", "kind", "name", "expires", "issued", "host", "notes", "cost", "currency", "note", "provider", "reference", "lead", "recurrence", "notice", "months", "url", "tags"];
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
@@ -257,6 +257,33 @@ fn apply_opts(it: &mut Item, a: &Args, today: Date) -> Result<(), String> {
     Ok(())
 }
 
+/// `--also-owner NAME` (repeatable: an existing person, company… by name, plate or tax id, else
+/// a new one of the kind its name says) and `--remove-owner NAME`: the item's other owners.
+fn apply_other_owners(s: &Store, it: &mut Item, a: &Args) -> Result<(), String> {
+    let all = s.entities().map_err(|e| e.to_string())?;
+    for (k, v) in &a.opts {
+        match k.as_str() {
+            "also-owner" => {
+                let (id, _) = s.find_or_create_entity(v, None).map_err(|e| e.to_string())?;
+                if it.entity != Some(id) && !it.co_owners.contains(&id) {
+                    it.co_owners.push(id);
+                }
+            }
+            "remove-owner" => {
+                let e = vigia_core::entity::find(&all, v).ok_or_else(|| i18n::t!("cli.err.no_entity", value = v))?;
+                it.co_owners.retain(|x| *x != e.id);
+                if it.entity == Some(e.id) {
+                    // the next owner becomes the main one
+                    it.entity = None;
+                    it.owner.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn id_arg(a: &Args) -> Result<i64, String> {
     a.pos.first().and_then(|s| s.parse().ok()).ok_or_else(|| i18n::t!("cli.err.needs_id"))
 }
@@ -361,6 +388,7 @@ fn run_command(a: &Args) -> Result<(), String> {
                 return Err(i18n::t!("cli.err.add_usage"));
             };
             apply_opts(&mut it, a, today)?;
+            apply_other_owners(&s, &mut it, a)?;
             if it.name.trim().is_empty() {
                 it.name = it.kind.label();
             }
@@ -375,7 +403,9 @@ fn run_command(a: &Args) -> Result<(), String> {
                 it.kind = Kind::from_id(k).ok_or_else(|| i18n::t!("cli.err.bad_kind", value = k))?;
             }
             apply_opts(&mut it, a, today)?;
+            apply_other_owners(&s, &mut it, a)?;
             s.update(&it).map_err(|e| e.to_string())?;
+            let it = s.item(it.id).map_err(|e| e.to_string())?;
             out(a, item_json(&it, today), || line(&it, today));
         }
         "renew" => {
@@ -630,6 +660,38 @@ mod tests {
         run(&args(&["--db", d, "export", "csv", dir.path().join("x.csv").to_str().unwrap()])).unwrap();
         run(&args(&["--db", d, "import", dir.path().join("x.csv").to_str().unwrap()])).unwrap();
         assert_eq!(Store::open(&db).unwrap().items().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn companies_and_several_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("o.db");
+        let d = db.to_str().unwrap();
+        {
+            let s = Store::create(&db).unwrap();
+            s.insert_entity(&Entity::new(EntityKind::Company, "Otherwise SAS")).unwrap();
+            s.insert_entity(&Entity::new(EntityKind::Company, "Otherwise Technologies LLC")).unwrap();
+        }
+        run(&args(&["--db", d, "add", "--kind", "domain", "vcity.io", "--owner", "Otherwise Technologies LLC", "--also-owner", "Juan Guarín", "--expires", "2099-01-01"])).unwrap();
+        let s = Store::open(&db).unwrap();
+        let es = s.entities().unwrap();
+        let id = |n: &str| es.iter().find(|e| e.name == n).map(|e| e.id).unwrap();
+        let it = s.items().unwrap().remove(0);
+        assert_eq!((it.owner_kind, it.owner_ids()), (Some(EntityKind::Company), vec![id("Otherwise Technologies LLC"), id("Juan Guarín")]));
+        assert_eq!(es.iter().find(|e| e.name == "Juan Guarín").unwrap().kind, EntityKind::Person);
+        drop(s);
+        // a new company owner by its name, then the person removed (accents don't matter)
+        run(&args(&["--db", d, "edit", &it.id.to_string(), "--also-owner", "Acme Technologies", "--remove-owner", "juan guarin"])).unwrap();
+        let s = Store::open(&db).unwrap();
+        let es = s.entities().unwrap();
+        let acme = es.iter().find(|e| e.name == "Acme Technologies").unwrap();
+        assert_eq!(acme.kind, EntityKind::Company);
+        assert_eq!(s.item(it.id).unwrap().owner_ids(), vec![id("Otherwise Technologies LLC"), acme.id]);
+        drop(s);
+        run(&args(&["--db", d, "edit", &it.id.to_string(), "--remove-owner", "Otherwise Technologies LLC"])).unwrap();
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.item(it.id).unwrap().owner_ids(), vec![acme.id], "the other owner becomes the main one");
+        assert!(run(&args(&["--db", d, "edit", &it.id.to_string(), "--remove-owner", "Nadie"])).is_err());
     }
 
     #[test]

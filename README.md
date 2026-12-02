@@ -40,7 +40,10 @@ engine, for scripts and AI agents.
   file** of just its deadlines.
 - **One or more owners.** An item can belong to several people and / or companies (a car two
   people own, a domain a company holds with its founder): the form's *Belongs to* takes the main
-  owner and *Another owner* adds more. Entities own entities too, as *owner* links (people own a
+  owner and *Another owner* adds more. Typing in *Belongs to* suggests existing owners of every
+  kind, each with its icon (case and accents don't matter: `otherwise` finds both companies,
+  `guarin` finds Guarín), then *New person* and *New company* (preselected when the name reads
+  like one: SAS, LLC, Inc., Technologies…); ↑ / ↓, Enter and Esc work the list. Entities own entities too, as *owner* links (people own a
   company, a company owns a car). An owner's page, the list filter and the sidebar counts include
   what it owns directly and, marked *via Otherwise SAS*, what it owns through what it owns. The
   Map draws an edge from every owner. Entities can be **archived** (a sold car): out of the
@@ -157,6 +160,7 @@ takes `--json`.
 vigia due --days 30 --json            # what expires in the next 30 days (and what already did)
 vigia list --status soon --owner Ana  # filters: status, owner, category, free text
 vigia add "Pasaporte @Ana 12/05/2031" # quick-add syntax, or --kind passport --name … --expires …
+vigia edit 7 --owner "Otherwise SAS" --also-owner Juan   # several owners; --remove-owner NAME
 vigia renew 7 --expires 2036-05-12 --cost 420000 --note "consulado"
 vigia check --all                     # RDAP / TLS checks of the items that opted in
 vigia export ics vigia.ics            # or csv; import FILE.csv; backup FILE.zip

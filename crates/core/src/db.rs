@@ -1250,6 +1250,70 @@ mod tests {
         assert!(s.entities().unwrap().iter().all(|e| !e.archived));
     }
 
+    /// The sidebar's count of each entity, by name.
+    fn sidebar_counts(s: &Store) -> Vec<(String, usize)> {
+        let (es, items, rels) = (s.entities().unwrap(), s.items().unwrap(), s.relations().unwrap());
+        crate::view::sections(&es, &items, &rels).into_iter().flat_map(|(_, v)| v.into_iter().map(|(e, n)| (e.name.clone(), n))).collect()
+    }
+
+    #[test]
+    fn companies_own_items_and_count_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::create(&dir.path().join("c.db")).unwrap();
+        s.insert_entity(&Entity::new(EntityKind::Company, "Otherwise SAS")).unwrap();
+        let llc = s.insert_entity(&Entity::new(EntityKind::Company, "Otherwise Technologies LLC")).unwrap();
+        let juan = s.insert_entity(&Entity::new(EntityKind::Person, "Juan Camilo Guarín")).unwrap();
+        // picked from the suggestions: the entity itself, with a person as another owner
+        let vcity = s.insert(&Item { owner: "Otherwise Technologies LLC".into(), entity: Some(llc), co_owners: vec![juan], ..Item::new(Kind::Domain, "vcity.io") }).unwrap();
+        let it = s.item(vcity).unwrap();
+        assert_eq!((it.entity, it.owner_kind, it.co_owners.clone()), (Some(llc), Some(EntityKind::Company), vec![juan]));
+        // "New company" in the form: a new owner of that kind
+        let tech = s.insert(&Item { owner: "Acme Labs".into(), owner_kind: Some(EntityKind::Company), ..Item::new(Kind::Domain, "acme.dev") }).unwrap();
+        let acme = s.item(tech).unwrap().entity.unwrap();
+        assert_eq!(s.entity(acme).unwrap().kind, EntityKind::Company);
+        // a name typed without a pick: an accent-free spelling still finds the person
+        let p = s.insert(&Item { owner: "juan camilo guarin".into(), ..Item::new(Kind::Passport, "Pasaporte") }).unwrap();
+        assert_eq!(s.item(p).unwrap().entity, Some(juan));
+        let counts = sidebar_counts(&s);
+        let n = |name: &str| counts.iter().find(|(e, _)| e == name).map(|(_, n)| *n);
+        assert_eq!(n("Otherwise Technologies LLC"), Some(1), "a company counts what it owns");
+        assert_eq!(n("Otherwise SAS"), Some(0));
+        assert_eq!(n("Juan Camilo Guarín"), Some(2), "his passport and the domain he co-owns");
+        assert_eq!(n("Acme Labs"), Some(1));
+    }
+
+    #[test]
+    fn older_libraries_keep_company_owners() {
+        // a 0.6 library (version 5): a domain held by a company, another by a person
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            c.pragma_update(None, "application_id", APPLICATION_ID).unwrap();
+            let tx = c.transaction().unwrap();
+            for step in &MIGRATIONS[..5] {
+                tx.execute_batch(step).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 5).unwrap();
+            tx.commit().unwrap();
+            c.execute("INSERT INTO entities (id, kind, name) VALUES (1, 'company', 'Otherwise Technologies LLC'), (2, 'person', 'Ana'), (3, 'company', 'Otherwise SAS')", []).unwrap();
+            c.execute("INSERT INTO relations (from_id, to_id, role) VALUES (2, 3, 'owner')", []).unwrap();
+            c.execute("INSERT INTO items (id, kind, name, owner, category, host, entity_id) VALUES (1, 'domain', 'vcity.io', 'Otherwise Technologies LLC', 'digital', 'vcity.io', 1), (2, 'domain', 'ana.dev', 'Ana', 'digital', 'ana.dev', 2), (3, 'rut', 'RUT', 'Otherwise SAS', 'company', '', 3)", []).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.version().unwrap(), latest_version());
+        let vcity = s.item(1).unwrap();
+        assert_eq!((vcity.entity, vcity.owner.as_str(), vcity.owner_kind, vcity.owner_ids()), (Some(1), "Otherwise Technologies LLC", Some(EntityKind::Company), vec![1]));
+        assert_eq!(s.entity(1).unwrap().kind, EntityKind::Company, "a company stays a company");
+        let counts = sidebar_counts(&s);
+        assert!(counts.contains(&("Otherwise Technologies LLC".into(), 1)));
+        assert!(counts.contains(&("Otherwise SAS".into(), 1)));
+        assert!(counts.contains(&("Ana".into(), 2)), "her domain and, through her company, its RUT");
+        // and the migrated file takes a second owner
+        s.update(&Item { co_owners: vec![2], ..vcity }).unwrap();
+        assert_eq!(s.item(1).unwrap().owner_ids(), vec![1, 2]);
+    }
+
     #[test]
     fn several_owners_and_archived_entities() {
         let dir = tempfile::tempdir().unwrap();

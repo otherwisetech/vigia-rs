@@ -251,7 +251,10 @@ impl VigiaApp {
         for (k, it) in items.iter().enumerate() {
             let id = it.id;
             let color = t.status(it.status(today));
-            let owners = it.owner_ids().into_iter().filter_map(|o| d.entity(o).map(|e| e.name.clone())).collect::<Vec<_>>().join(", ");
+            let mut owners = it.owner_ids().into_iter().filter_map(|o| d.entity(o).map(|e| e.name.clone())).collect::<Vec<_>>().join(", ");
+            if owners.is_empty() {
+                owners = it.owner.trim().to_string();
+            }
             let hover = t.canvas;
             list = list.child(
                 div()

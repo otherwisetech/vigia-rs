@@ -9,11 +9,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::input::{self as input, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{IconName, Sizable as _};
 use vigia_core::date::{self, Date};
-use vigia_core::entity::{self, EntityKind};
+use vigia_core::entity::{self, EntityKind, OwnerChoice};
 use vigia_core::holidays::{BusinessDays, Country, Shift};
 use vigia_core::fields::Field;
 use vigia_core::model::{Category, Item, ItemId, Kind, Recurrence, State, Unit, leads_text, parse_leads};
@@ -46,6 +46,14 @@ pub struct EditForm {
     pub owner_kind: Option<EntityKind>,
     /// Owners besides the one typed (a car two people own).
     pub co_owners: Vec<vigia_core::entity::EntityId>,
+    /// The owner picked from the suggestions, while the field still holds its name.
+    pub owner_pick: Option<vigia_core::entity::EntityId>,
+    /// "New person / company" was picked: a new owner even when the name looks like another's.
+    pub owner_new: bool,
+    /// The "Belongs to" suggestions are open (typing opens them; a pick or Esc closes them).
+    pub owner_menu: bool,
+    /// The highlighted suggestion (↑ / ↓); `None` is the preselected one.
+    pub owner_sel: Option<usize>,
     pub issued: Entity<InputState>,
     pub expires: Entity<InputState>,
     pub term: Entity<InputState>,
@@ -104,7 +112,16 @@ impl VigiaApp {
         let expires = mk(d2s(it.expires), date_ph.clone(), window, cx);
         let issued = if it.kind.is_celebration() { mk(celebration_text(&it), i18n::t!("app.edit.day_ph"), window, cx) } else { mk(d2s(it.issued), date_ph, window, cx) };
         let owner = mk(it.owner.clone(), i18n::t!("app.edit.owner_ph"), window, cx);
-        let subs = vec![cx.observe(&expires, |_, _, cx| cx.notify()), cx.observe(&issued, |_, _, cx| cx.notify()), cx.observe(&owner, |_, _, cx| cx.notify())];
+        let subs = vec![
+            cx.observe(&expires, |_, _, cx| cx.notify()),
+            cx.observe(&issued, |_, _, cx| cx.notify()),
+            cx.observe(&owner, |_, _, cx| cx.notify()),
+            cx.subscribe(&owner, |this, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    this.owner_typed(cx);
+                }
+            }),
+        ];
         EditForm {
             id: it.id,
             kind: it.kind,
@@ -118,6 +135,10 @@ impl VigiaApp {
             // a template for an owner still to name brings that owner's kind
             owner_kind: it.owner_kind.filter(|_| it.entity.is_none() && it.id == 0),
             co_owners: it.co_owners.clone(),
+            owner_pick: None,
+            owner_new: false,
+            owner_menu: false,
+            owner_sel: None,
             issued,
             expires,
             term: mk(it.term_months.map(|v| v.to_string()).unwrap_or_default(), String::new(), window, cx),
@@ -158,7 +179,10 @@ impl VigiaApp {
     pub fn start_new_with(&mut self, it: Item, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
         self.entity_edit = None;
-        let f = self.form_from(Item { id: 0, ..it }, window, cx);
+        let mut f = self.form_from(Item { id: 0, ..it }, window, cx);
+        // a prefilled owner that names nobody for sure (`Otherwise`): show the choices
+        let typed = f.owner.read(cx).value().trim().to_string();
+        f.owner_menu = f.base.entity.is_none() && !typed.is_empty() && entity::find(&self.data.read(cx).entities, &typed).is_none();
         self.edit = Some(f);
         cx.notify();
     }
@@ -192,11 +216,80 @@ impl VigiaApp {
         cx.notify();
     }
 
+    /// The owner field changed: the suggestions open again, unless it now holds the name just
+    /// picked (setting it is a change too).
+    fn owner_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = self.edit.as_ref() else { return };
+        let text = f.owner.read(cx).value().trim().to_string();
+        let picked = f.owner_pick.and_then(|id| self.data.read(cx).entity(id)).is_some_and(|e| entity::fold(e.name.trim()) == entity::fold(&text));
+        let Some(f) = self.edit.as_mut() else { return };
+        if !picked {
+            f.owner_pick = None;
+            f.owner_new = false;
+            f.owner_menu = !text.is_empty();
+            f.owner_sel = None;
+        }
+        cx.notify();
+    }
+
+    /// The "Belongs to" suggestions for what the field holds, and the line highlighted.
+    fn owner_suggestions(&self, cx: &App) -> (Vec<OwnerChoice>, usize) {
+        let Some(f) = self.edit.as_ref() else { return (Vec::new(), 0) };
+        let typed = f.owner.read(cx).value().to_string();
+        let (v, pre) = entity::owner_choices(&self.data.read(cx).entities, &typed, &f.co_owners, Some(f.kind), f.owner_kind, 6);
+        let sel = f.owner_sel.filter(|i| *i < v.len()).unwrap_or(pre);
+        (v, sel)
+    }
+
+    fn owner_menu_open(&self, cx: &App) -> bool {
+        self.edit.as_ref().is_some_and(|f| f.owner_menu) && !self.owner_suggestions(cx).0.is_empty()
+    }
+
+    /// ↑ / ↓ through the suggestions.
+    fn owner_move(&mut self, by: isize, cx: &mut Context<Self>) {
+        let (v, sel) = self.owner_suggestions(cx);
+        if let Some(f) = self.edit.as_mut()
+            && !v.is_empty()
+        {
+            f.owner_sel = Some((sel as isize + by).rem_euclid(v.len() as isize) as usize);
+            cx.notify();
+        }
+    }
+
+    /// Takes a suggestion: an existing owner fills the field with its name; a new one sets the
+    /// kind it will be created as.
+    fn pick_owner(&mut self, choice: OwnerChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let ent = match choice {
+            OwnerChoice::Existing(id) => self.data.read(cx).entity(id).cloned(),
+            OwnerChoice::New(_) => None,
+        };
+        let Some(f) = self.edit.as_mut() else { return };
+        f.owner_menu = false;
+        f.owner_sel = None;
+        match (choice, ent) {
+            (OwnerChoice::Existing(id), Some(e)) => {
+                f.owner_pick = Some(id);
+                f.owner_new = false;
+                f.owner_kind = Some(e.kind);
+                let owner = f.owner.clone();
+                owner.update(cx, |s, cx| s.set_value(e.name.clone(), window, cx));
+            }
+            (OwnerChoice::New(k), _) => {
+                f.owner_pick = None;
+                f.owner_new = true;
+                f.owner_kind = Some(k);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     pub fn save_edit(&mut self, cx: &mut Context<Self>) {
         let Some(f) = self.edit.as_ref() else { return };
         let today = Data::today();
         let order = Self::order();
         let val = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+        let ents = self.data.read(cx).entities.clone();
         let parse_date = |e: &Entity<InputState>| -> Result<Option<Date>, String> {
             let v = val(e);
             if v.is_empty() {
@@ -224,6 +317,13 @@ impl VigiaApp {
             if owner.to_lowercase() != f.base.owner.trim().to_lowercase() {
                 it.entity = None;
                 it.owner_kind = Some(f.owner_kind.unwrap_or_else(|| entity::guess(&owner, Some(f.kind))));
+            }
+            // picked from the suggestions: that owner, even when another shares a word of its name
+            if let Some(e) = f.owner_pick.and_then(|id| ents.iter().find(|e| e.id == id))
+                && entity::fold(e.name.trim()) == entity::fold(&owner)
+            {
+                it.entity = Some(e.id);
+                it.owner_kind = Some(e.kind);
             }
             it.owner = owner;
             it.co_owners = f.co_owners.clone();
@@ -261,10 +361,22 @@ impl VigiaApp {
             it.notes = f.notes.read(cx).value().to_string();
             Ok(it)
         })();
-        let it = match result {
+        let mut it = match result {
             Ok(it) => it,
             Err(e) => return self.toast(e, cx),
         };
+        // "New person / company" with a name the store would take for an existing owner (a
+        // word they share): create it first so it stays new
+        if f.owner_new
+            && it.entity.is_none()
+            && entity::find(&ents, &it.owner).is_some_and(|e| entity::fold(e.name.trim()) != entity::fold(it.owner.trim()))
+        {
+            let new = vigia_core::entity::Entity::new(it.owner_kind.unwrap_or_default(), it.owner.trim());
+            match self.data.update(cx, |d, cx| d.save_entity(new, cx)) {
+                Ok(id) => it.entity = Some(id),
+                Err(e) => return self.toast(e, cx),
+            }
+        }
         // saving looks a domain or certificate up when it is new or its name changed
         match self.data.update(cx, |d, cx| d.save(it, cx)) {
             Ok(id) => {
@@ -586,9 +698,91 @@ impl VigiaApp {
         Self::panel_shell(t, "panel").gap(px(14.)).pb(px(20.)).child(head).child(actions).child(body).children(notes).child(check).child(att).child(hist)
     }
 
+    /// The "Belongs to" suggestions under the field: existing owners of every kind with their
+    /// icon, then a new person or company named as typed.
+    fn owner_menu(&self, t: &Tokens, typed: &str, choices: &[OwnerChoice], sel: usize, cx: &mut Context<Self>) -> Div {
+        let d = self.data.read(cx);
+        let mut list = div().flex().flex_col().p(px(4.)).rounded(px(8.)).border_1().border_color(t.border).bg(t.surface).shadow_md();
+        for (i, c) in choices.iter().copied().enumerate() {
+            let (kind, name, sub, new) = match c {
+                OwnerChoice::Existing(id) => match d.entity(id) {
+                    Some(e) => (e.kind, e.name.clone(), e.kind.label(), false),
+                    None => continue,
+                },
+                OwnerChoice::New(k) => (
+                    k,
+                    match k {
+                        EntityKind::Person => i18n::t!("app.edit.new_person"),
+                        EntityKind::Company => i18n::t!("app.edit.new_company"),
+                        k => i18n::t!("app.edit.new_kind", kind = k.label()),
+                    },
+                    typed.to_string(),
+                    true,
+                ),
+            };
+            let first_new = new && !matches!(choices.get(i.wrapping_sub(1)), Some(OwnerChoice::New(_)));
+            let hover = t.raised;
+            list = list
+                .when(first_new && i > 0, |l| l.child(div().my(px(3.)).h(px(1.)).bg(t.border)))
+                .child(
+                    div()
+                        .id(("owner-opt", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(i == sel, |r| r.bg(t.accent_soft))
+                        .when(i != sel, |r| r.hover(move |s| s.bg(hover)))
+                        .child(ui::entity_icon(kind, 14., if new { t.accent } else { t.ink_muted }))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).when(new, |r| r.text_color(t.accent).font_weight(FontWeight::MEDIUM)).child(name))
+                        .child(div().flex_none().max_w(px(140.)).truncate().text_size(px(11.)).text_color(t.ink_muted).child(sub))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_owner(c, window, cx))),
+                );
+        }
+        div().flex().flex_col().gap(px(3.)).child(list).child(div().text_size(px(11.)).text_color(t.ink_faint).child(i18n::t!("app.edit.owner_keys")))
+    }
+
     fn render_form(&self, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let f = self.edit.as_ref().expect("form");
         let today = Data::today();
+        let typed = f.owner.read(cx).value().trim().to_string();
+        let (choices, sel) = self.owner_suggestions(cx);
+        let menu_open = f.owner_menu && !choices.is_empty();
+        let owner_hint: Option<AnyElement> = if typed.is_empty() {
+            None
+        } else if menu_open {
+            Some(self.owner_menu(t, &typed, &choices, sel, cx).into_any_element())
+        } else {
+            let ents = &self.data.read(cx).entities;
+            let picked = f.owner_pick.and_then(|id| ents.iter().find(|e| e.id == id)).filter(|e| entity::fold(e.name.trim()) == entity::fold(&typed));
+            match picked.or_else(|| if f.owner_new { None } else { entity::find(ents, &typed) }) {
+                Some(e) => Some(div().flex().items_center().gap(px(5.)).text_size(px(12.)).text_color(t.ink_muted).child(ui::entity_icon(e.kind, 12., t.ink_muted)).child(i18n::t!("app.edit.owner_existing", name = e.name, kind = e.kind.label())).into_any_element()),
+                None => {
+                    let cur = f.owner_kind.unwrap_or_else(|| entity::guess(&typed, Some(f.kind)));
+                    let weak = cx.entity().downgrade();
+                    let picker = Button::new("form-owner-kind").outline().xsmall().label(cur.label()).dropdown_menu(move |mut menu, _, _| {
+                        for k in EntityKind::ALL {
+                            let w = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(k.label()).icon(ui::entity_glyph(k)).checked(k == cur).on_click(move |_, _, cx| {
+                                w.update(cx, |this, cx| {
+                                    if let Some(f) = this.edit.as_mut() {
+                                        f.owner_kind = Some(k);
+                                        f.owner_new = true;
+                                    }
+                                    cx.notify();
+                                })
+                                .ok();
+                            }));
+                        }
+                        menu
+                    });
+                    Some(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.ink_muted).child(ui::entity_icon(cur, 12., t.ink_muted)).child(i18n::t!("app.edit.owner_new")).child(picker).into_any_element())
+                }
+            }
+        };
         let ro = self.data.read(cx).read_only();
         let label = |s: String| div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.ink_muted).child(s);
         let field = |s: String, e: &Entity<InputState>| div().flex().flex_col().gap(px(3.)).child(label(s)).child(Input::new(e).small());
@@ -661,35 +855,6 @@ impl VigiaApp {
             }
             menu
         });
-        let typed = f.owner.read(cx).value().trim().to_string();
-        let owner_hint: Option<AnyElement> = if typed.is_empty() {
-            None
-        } else {
-            let ents = &self.data.read(cx).entities;
-            match entity::find(ents, &typed) {
-                Some(e) => Some(div().flex().items_center().gap(px(5.)).text_size(px(12.)).text_color(t.ink_muted).child(ui::entity_icon(e.kind, 12., t.ink_muted)).child(i18n::t!("app.edit.owner_existing", name = e.name, kind = e.kind.label())).into_any_element()),
-                None => {
-                    let cur = f.owner_kind.unwrap_or_else(|| entity::guess(&typed, Some(f.kind)));
-                    let weak = cx.entity().downgrade();
-                    let picker = Button::new("form-owner-kind").outline().xsmall().label(cur.label()).dropdown_menu(move |mut menu, _, _| {
-                        for k in EntityKind::ALL {
-                            let w = weak.clone();
-                            menu = menu.item(PopupMenuItem::new(k.label()).checked(k == cur).on_click(move |_, _, cx| {
-                                w.update(cx, |this, cx| {
-                                    if let Some(f) = this.edit.as_mut() {
-                                        f.owner_kind = Some(k);
-                                    }
-                                    cx.notify();
-                                })
-                                .ok();
-                            }));
-                        }
-                        menu
-                    });
-                    Some(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.ink_muted).child(ui::entity_icon(cur, 12., t.ink_muted)).child(i18n::t!("app.edit.owner_new")).child(picker).into_any_element())
-                }
-            }
-        };
         let kind = f.kind;
         let spec = kind.form();
         let shows = |x: Field| spec.shows(x, &f.base);
@@ -728,7 +893,7 @@ impl VigiaApp {
             owners_row = owners_row.child(Button::new("co-owner-add").ghost().xsmall().icon(IconName::Plus).label(i18n::t!("app.edit.add_owner")).dropdown_menu(move |mut menu, _, _| {
                 for (id, name, k) in candidates.clone() {
                     let w = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(i18n::t!("app.edit.owner_choice", name = name, kind = k.label())).on_click(move |_, _, cx| {
+                    menu = menu.item(PopupMenuItem::new(i18n::t!("app.edit.owner_choice", name = name, kind = k.label())).icon(ui::entity_glyph(k)).on_click(move |_, _, cx| {
                         w.update(cx, |this, cx| {
                             if let Some(f) = this.edit.as_mut()
                                 && !f.co_owners.contains(&id)
@@ -752,7 +917,40 @@ impl VigiaApp {
             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if f.id == 0 { i18n::t!("app.item.new") } else { i18n::t!("app.item.edit") }))
             .child(half(div().flex().flex_col().gap(px(3.)).child(label(i18n::t!("app.field.kind"))).child(kind_btn), div().flex().flex_col().gap(px(3.)).child(label(i18n::t!("app.field.category"))).child(cat_btn)))
             .child(field(i18n::t!("app.field.name"), &f.name))
-            .child(field(i18n::t!("app.field.owner"), &f.owner))
+            .child(
+                // ↑ / ↓ / Enter / Esc work the suggestions before the field sees them
+                field(i18n::t!("app.field.owner"), &f.owner)
+                    .capture_action(cx.listener(|this, _: &input::MoveUp, _, cx| {
+                        if this.owner_menu_open(cx) {
+                            this.owner_move(-1, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::MoveDown, _, cx| {
+                        if this.owner_menu_open(cx) {
+                            this.owner_move(1, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::Enter, window, cx| {
+                        if this.owner_menu_open(cx) {
+                            let (v, sel) = this.owner_suggestions(cx);
+                            if let Some(c) = v.get(sel).copied() {
+                                this.pick_owner(c, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
+                        if this.owner_menu_open(cx) {
+                            if let Some(f) = this.edit.as_mut() {
+                                f.owner_menu = false;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    })),
+            )
             .children(owner_hint)
             .when(show_owners_row, |d| d.child(owners_row));
         if kind.is_celebration() {
