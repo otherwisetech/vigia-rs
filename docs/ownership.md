@@ -37,6 +37,19 @@ person or a company. The new-item form and the templates no longer preset a *dig
 them; the kind of a new owner is guessed from the name (a legal suffix is a company, a domain
 name is a digital entity, anything else a person) and can be changed.
 
+## Belongs to (form, CLI)
+
+`entity::owner_choices` gives the form's suggestions: existing owners of every kind
+(`entity::search`: each typed word starts a word of the name, case and accents ignored, or the
+text starts the identifier; archived ones and the item's other owners left out), then, unless
+one has exactly that name, *New person* and *New company* (and first the kind a plate or the
+item's type says). A name that reads like a company (`entity::looks_like_company`: a legal
+suffix or a business word such as *Technologies*) preselects *New company*. A pick is kept as
+the item's entity, so `Otherwise` with two companies of that word never falls back to a new
+person. `entity::find` (CLI, MCP, the store) ignores accents too. The CLI sets the other owners
+with `--also-owner NAME` (repeatable) and `--remove-owner NAME`. No schema change: companies
+and several owners were already in migration 6.
+
 ## Migration 6 (from 0.6.x)
 
 Forward-only and in one transaction, tested by `db::tests::version_6_owners_and_digital_twins`:

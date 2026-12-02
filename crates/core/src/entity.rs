@@ -288,10 +288,125 @@ pub fn suggest_kind(e: &Entity, items: &[&Item]) -> Option<EntityKind> {
     (first != EntityKind::Person && items.iter().all(|i| i.kind.entity_kind() == Some(first))).then_some(first)
 }
 
-/// The kind for a new entity named `name` on an item of type `item`: the name's own pattern,
-/// else the template's, else a person.
+/// Words that make a name of two or more words a company even without a legal suffix
+/// (`Otherwise Technologies`, `Grupo Éxito`), compared folded.
+const COMPANY_WORDS: &[&str] = &[
+    "technologies", "technology", "tech", "holdings", "holding", "group", "grupo", "company", "compania", "corporation", "consulting", "consultores", "solutions", "soluciones", "services", "servicios", "inversiones", "asociados", "associates", "industries", "industrias", "labs", "studios", "ventures", "partners", "enterprises", "systems", "sistemas", "foundation", "fundacion", "comercializadora", "distribuidora", "constructora",
+];
+
+/// A name that reads like a company: a legal suffix (`… SAS`, `… LLC`, `S.A.`), or a business
+/// word (`Otherwise Technologies`). A single word never does.
+pub fn looks_like_company(name: &str) -> bool {
+    let n = name.trim();
+    n.split_whitespace().count() > 1 && (has_legal_suffix(n) || n.split_whitespace().any(|w| COMPANY_WORDS.contains(&key(w).as_str())))
+}
+
+/// The kind for a new entity named `name` on an item of type `item`: the name's own pattern
+/// (a business word counts as a company), else the template's, else a person.
 pub fn guess(name: &str, item: Option<Kind>) -> EntityKind {
-    infer(name).or(item.and_then(Kind::entity_kind)).unwrap_or(EntityKind::Person)
+    infer(name).or_else(|| looks_like_company(name).then_some(EntityKind::Company)).or(item.and_then(Kind::entity_kind)).unwrap_or(EntityKind::Person)
+}
+
+/// Lowercase without accents or other marks: `Guarín` → `guarin`, `ÉXITO` → `exito`, `Ñandú`
+/// → `nandu`. Matching only; never stored.
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ą' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ç' | 'ć' | 'č' => 'c',
+            'š' | 'ś' => 's',
+            'ž' | 'ź' | 'ż' => 'z',
+            'ł' => 'l',
+            'ř' => 'r',
+            'ď' => 'd',
+            'ť' => 't',
+            c => c,
+        })
+        .collect()
+}
+
+/// Folded letters and digits only, for identifiers and single words: `Guarín,` → `guarin`.
+fn key(s: &str) -> String {
+    fold(s).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The entities (any kind, archived ones left out) a typed owner may mean, best first: every
+/// typed word starts a word of the name (case and accents ignored: `otherwise` finds both
+/// `Otherwise SAS` and `Otherwise Technologies LLC`, `guarin` finds `Juan Guarín`), or the
+/// text is (the start of) its identifier. The same name comes first, then names that start
+/// with the text, then the rest, each by name.
+pub fn search<'a>(entities: &'a [Entity], query: &str) -> Vec<&'a Entity> {
+    let words: Vec<String> = query.split_whitespace().map(key).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let q = fold(query.trim());
+    let qid = normalize_ident(query);
+    let mut hits: Vec<(u8, String, &Entity)> = entities
+        .iter()
+        .filter(|e| !e.archived)
+        .filter_map(|e| {
+            let name = fold(e.name.trim());
+            let name_words: Vec<String> = e.name.split_whitespace().map(key).filter(|w| !w.is_empty()).collect();
+            let by_name = words.iter().all(|w| name_words.iter().any(|n| n.starts_with(w.as_str())));
+            let by_ident = qid.chars().count() >= 3 && !e.ident.is_empty() && normalize_ident(&e.ident).starts_with(&qid);
+            let rank = if name == q {
+                0
+            } else if by_name && name.starts_with(&q) {
+                1
+            } else if by_name {
+                2
+            } else if by_ident {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, name, e))
+        })
+        .collect();
+    hits.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    hits.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// One line of the "Belongs to" suggestions: an existing owner, or a new one of a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerChoice {
+    Existing(EntityId),
+    New(EntityKind),
+}
+
+/// The "Belongs to" suggestions for `typed` on an item of type `item`: up to `limit` existing
+/// owners of any kind ([`search`], leaving out `skip`, the item's other owners), then, unless one
+/// has exactly that name, a new person and a new company (and first the kind the name or the
+/// type says, when it is another: a plate is a vehicle). The second value is the line to
+/// preselect: the best match, else the new owner of the kind `chosen` or the guessed one (a
+/// name that reads like a company preselects *New company*).
+pub fn owner_choices(entities: &[Entity], typed: &str, skip: &[EntityId], item: Option<Kind>, chosen: Option<EntityKind>, limit: usize) -> (Vec<OwnerChoice>, usize) {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let found: Vec<&Entity> = search(entities, typed).into_iter().filter(|e| !skip.contains(&e.id)).take(limit).collect();
+    let exact = found.iter().any(|e| fold(e.name.trim()) == fold(typed));
+    let mut out: Vec<OwnerChoice> = found.iter().map(|e| OwnerChoice::Existing(e.id)).collect();
+    if exact {
+        return (out, 0);
+    }
+    let want = chosen.unwrap_or_else(|| guess(typed, item));
+    if !matches!(want, EntityKind::Person | EntityKind::Company) {
+        out.push(OwnerChoice::New(want));
+    }
+    out.push(OwnerChoice::New(EntityKind::Person));
+    out.push(OwnerChoice::New(EntityKind::Company));
+    let pre = if found.is_empty() { out.iter().position(|c| *c == OwnerChoice::New(want)).unwrap_or(0) } else { 0 };
+    (out, pre)
 }
 
 /// The existing entity a typed reference means: the same name, the same identifier (plate,
@@ -301,7 +416,8 @@ pub fn find<'a>(entities: &'a [Entity], query: &str) -> Option<&'a Entity> {
     if q.is_empty() {
         return None;
     }
-    if let Some(e) = entities.iter().find(|e| e.name.trim().to_lowercase() == q.to_lowercase()) {
+    let fq = fold(q);
+    if let Some(e) = entities.iter().find(|e| fold(e.name.trim()) == fq) {
         return Some(e);
     }
     let nq = normalize_ident(q);
@@ -311,7 +427,8 @@ pub fn find<'a>(entities: &'a [Entity], query: &str) -> Option<&'a Entity> {
     if let Some(e) = entities.iter().find(|e| !e.ident.is_empty() && normalize_ident(&e.ident) == nq) {
         return Some(e);
     }
-    let mut by_word = entities.iter().filter(|e| e.name.split_whitespace().any(|w| normalize_ident(w) == nq));
+    let kq = key(q);
+    let mut by_word = entities.iter().filter(|e| e.name.split_whitespace().any(|w| key(w) == kq));
     match (by_word.next(), by_word.next()) {
         (Some(e), None) => Some(e),
         _ => None,
@@ -395,6 +512,72 @@ mod tests {
     }
 
     #[test]
+    fn search_across_kinds() {
+        let mk = |id, kind, name: &str, ident: &str| Entity { id, kind, name: name.into(), ident: ident.into(), ..Default::default() };
+        let es = vec![
+            mk(1, EntityKind::Company, "Otherwise SAS", "901.234.567-8"),
+            mk(2, EntityKind::Company, "Otherwise Technologies LLC", ""),
+            mk(3, EntityKind::Person, "Juan Camilo Guarín", ""),
+            mk(4, EntityKind::Person, "Camila", ""),
+            mk(5, EntityKind::Vehicle, "Mazda", "ABC123"),
+            Entity { archived: true, ..mk(6, EntityKind::Company, "Otherwise Old Corp", "") },
+            mk(7, EntityKind::Digital, "Otherwise", ""),
+        ];
+        let ids = |q: &str| search(&es, q).iter().map(|e| e.id).collect::<Vec<_>>();
+        // the same name first, then by name; archived ones never
+        assert_eq!(ids("Otherwise"), vec![7, 1, 2]);
+        assert_eq!(ids("otherwise"), vec![7, 1, 2], "case doesn't matter");
+        assert_eq!(ids("tech"), vec![2], "any word, not only the first");
+        assert_eq!(ids("other tech"), vec![2], "every typed word");
+        assert_eq!(ids("guarin"), vec![3], "accents don't matter");
+        assert_eq!(ids("GUARÍN"), vec![3]);
+        assert_eq!(ids("cam"), vec![4, 3], "names starting with it first");
+        assert_eq!(ids("abc-12"), vec![5], "an identifier's start");
+        assert_eq!(ids("9012345"), vec![1]);
+        assert_eq!(ids("ab"), Vec::<i64>::new(), "too short for an identifier");
+        assert!(ids("  ").is_empty());
+        assert!(ids("Luis").is_empty());
+        let kinds: Vec<EntityKind> = search(&es, "otherwise").iter().map(|e| e.kind).collect();
+        assert!(kinds.contains(&EntityKind::Company) && kinds.contains(&EntityKind::Digital));
+    }
+
+    #[test]
+    fn belongs_to_choices() {
+        use OwnerChoice::{Existing, New};
+        let mk = |id, kind, name: &str| Entity { id, kind, name: name.into(), ..Default::default() };
+        let es = vec![mk(1, EntityKind::Company, "Otherwise SAS"), mk(2, EntityKind::Company, "Otherwise Technologies LLC"), mk(3, EntityKind::Person, "Camila"), mk(4, EntityKind::Person, "Juan Camilo Guarín")];
+        // the user's case: both companies, then a new person or company
+        assert_eq!(owner_choices(&es, "Otherwise", &[], Some(Kind::Domain), None, 6), (vec![Existing(1), Existing(2), New(EntityKind::Person), New(EntityKind::Company)], 0));
+        // a name that reads like a company preselects "New company"
+        assert_eq!(owner_choices(&es, "Acme Technologies", &[], Some(Kind::Domain), None, 6), (vec![New(EntityKind::Person), New(EntityKind::Company)], 1));
+        assert_eq!(owner_choices(&es, "Luis", &[], Some(Kind::Domain), None, 6).1, 0, "else a person");
+        assert_eq!(owner_choices(&es, "Luis", &[], None, Some(EntityKind::Company), 6).1, 1, "the kind the user picked");
+        // the same name: nothing new to offer
+        assert_eq!(owner_choices(&es, "camila", &[], None, None, 6), (vec![Existing(3)], 0));
+        // other owners of the item are not offered again; the limit holds
+        assert_eq!(owner_choices(&es, "otherwise", &[1], None, None, 6).0[0], Existing(2));
+        assert_eq!(owner_choices(&es, "cam", &[], None, None, 1).0, vec![Existing(3), New(EntityKind::Person), New(EntityKind::Company)]);
+        // a plate or a template's kind comes first
+        assert_eq!(owner_choices(&es, "Mazda ABC123", &[], Some(Kind::Soat), None, 6), (vec![New(EntityKind::Vehicle), New(EntityKind::Person), New(EntityKind::Company)], 0));
+        assert!(owner_choices(&es, " ", &[], None, None, 6).0.is_empty());
+    }
+
+    #[test]
+    fn companies_by_name() {
+        for n in ["Otherwise SAS", "Otherwise S.A.S.", "Otherwise Technologies", "Otherwise Technologies LLC", "Acme, Inc.", "Grupo Éxito", "Acme Corp", "Siemens GmbH", "Bancolombia S.A.", "Foo Ltd"] {
+            assert!(looks_like_company(n), "{n}");
+            assert_eq!(guess(n, Some(Kind::Domain)), EntityKind::Company, "{n}");
+        }
+        for n in ["Otherwise", "Technologies", "Juan Camilo", "Ana María", "Camila"] {
+            assert!(!looks_like_company(n), "{n}");
+        }
+        assert_eq!(guess("Otherwise", Some(Kind::Domain)), EntityKind::Person);
+        // the version-2 migration's rule is unchanged: only legal suffixes
+        assert_eq!(infer("Otherwise Technologies"), None);
+        assert_eq!(fold("Ñandú ÉXITO Guarín"), "nandu exito guarin");
+    }
+
+    #[test]
     fn finding() {
         let mk = |id, kind, name: &str, ident: &str| Entity { id, kind, name: name.into(), ident: ident.into(), ..Default::default() };
         let es = vec![mk(1, EntityKind::Person, "Ana", ""), mk(2, EntityKind::Vehicle, "Mazda", "ABC123"), mk(3, EntityKind::Vehicle, "Moto XYZ12A", ""), mk(4, EntityKind::Person, "Ana María", ""), mk(5, EntityKind::Company, "Otherwise SAS", "901.234.567-8")];
@@ -403,6 +586,8 @@ mod tests {
         assert_eq!(find(&es, "XYZ12A").map(|e| e.id), Some(3));
         assert_eq!(find(&es, "9012345678").map(|e| e.id), Some(5));
         assert_eq!(find(&es, "María").map(|e| e.id), Some(4));
+        assert_eq!(find(&es, "maria").map(|e| e.id), Some(4), "accents don't matter");
+        assert_eq!(find(&es, "OTHERWISE sas").map(|e| e.id), Some(5));
         assert_eq!(find(&es, "Luis"), None);
         assert_eq!(find(&es, "  "), None);
     }

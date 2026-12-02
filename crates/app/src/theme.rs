@@ -43,6 +43,8 @@ pub fn tokens(cx: &App) -> Tokens {
 }
 
 /// Follows the system's light / dark appearance and sets the family font on gpui-component.
+/// `VIGIA_THEME=light|dark` pins one for this run only (screenshots); nothing is saved.
 pub fn apply(window: Option<&mut Window>, cx: &mut App) {
-    otherwise_ui::apply(otherwise_ui::Appearance::System, window, cx);
+    let pinned = std::env::var("VIGIA_THEME").ok();
+    otherwise_ui::apply(otherwise_ui::Appearance::parse(pinned.as_deref()), window, cx);
 }
