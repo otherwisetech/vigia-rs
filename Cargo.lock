@@ -7768,7 +7768,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vigia-app"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7790,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "vigia-cli"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chrono",
  "otherwise-link 0.5.0",
@@ -7802,7 +7802,7 @@ dependencies = [
 
 [[package]]
 name = "vigia-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chrono",
  "image",
@@ -7823,7 +7823,7 @@ dependencies = [
 
 [[package]]
 name = "vigia-i18n"
-version = "0.7.1"
+version = "0.7.2"
 
 [[package]]
 name = "vswhom"
